@@ -11,9 +11,80 @@ This document describes how to build a custom LLM proxy server using the `github
 
 ---
 
-## Why FastHTTP (No Framework Switch Needed)
+## HTTP Framework Coupling Analysis
 
-Bifrost already uses `github.com/valyala/fasthttp` with `github.com/fasthttp/router`, which is the fastest HTTP framework available in Go. Alternatives like Fiber wrap FastHTTP but add ergonomics overhead. Switching to `net/http`-based frameworks (Gin, Echo, Chi) would _reduce_ performance. The recommendation is to continue with FastHTTP + fasthttp/router directly, using it without the heavy framework layer that the full Bifrost transport introduces.
+### Does Bifrost core use only FastHTTP?
+
+**No — FastHTTP is pervasive, but at two distinct layers with very different implications:**
+
+#### Layer 1: Outbound HTTP client (providers) — deeply embedded, invisible to you
+
+All 45 provider implementations (`openai`, `anthropic`, `gemini`, `bedrock`, `ollama`, etc.) use `fasthttp.Client` internally for outbound calls to provider APIs. This is **inside** the `bifrost/core` module and not something you interact with. You cannot change this without forking the core.
+
+#### Layer 2: Inbound server middleware types — two small coupling points in `core/schemas`
+
+| File | What it does | Impact if using Hertz |
+|------|-------------|----------------------|
+| `schemas/plugin_native.go` | Defines `BifrostHTTPMiddleware` as `func(next fasthttp.RequestHandler) fasthttp.RequestHandler` | You won't use this type in a Hertz server; skip it |
+| `schemas/context_native.go` | `isNonCancellingContext` checks if ctx is `*fasthttp.RequestCtx` | Hertz context won't match; context behaves correctly |
+| `core/bifrost.go` | Uses `fasthttp.StatusBadRequest` (the integer `400`) | Trivial constant use, no real coupling |
+| `plugins/telemetry` | `HTTPMiddleware()` returns `fasthttp.RequestHandler` | Can't use this method with Hertz; write native Hertz middleware instead |
+
+#### Layer 3: The `BifrostRequest`/`BifrostResponse`/channel API — framework-agnostic
+
+The actual LLM dispatch interface (`bifrost.Init`, `ChatCompletionRequest`, `ChatCompletionStreamRequest`, etc.) is **completely framework-agnostic**. It receives a `*schemas.BifrostContext` (a `context.Context` wrapper) and returns channels/structs. This is what you call from your handler, regardless of whether that handler is FastHTTP, Hertz, Gin, or `net/http`.
+
+---
+
+### Can You Use Hertz (`cloudwego/hertz`)?
+
+**Yes, with minor adaptation work.** Here is exactly what works and what needs rewriting:
+
+| Component | Works with Hertz? | Notes |
+|-----------|-------------------|-------|
+| `bifrost.Init(...)` | ✅ Yes | Framework-agnostic |
+| `client.ChatCompletionRequest(ctx, req)` | ✅ Yes | Pass `context.Context` derived from Hertz request ctx |
+| `client.ChatCompletionStreamRequest(...)` | ✅ Yes | Write SSE using Hertz's `c.SetBodyStream` |
+| `schemas.LLMPlugin` (PreHook/PostHook) | ✅ Yes | Core plugin interface has no HTTP types |
+| `plugins/otel` LLM metrics | ✅ Yes | Pre/post hooks work; HTTP-level tracing middleware needs rewriting |
+| `plugins/telemetry` Prometheus LLM metrics | ✅ Yes | `LLMPlugin` interface works; `HTTPMiddleware()` method is skipped |
+| `BifrostHTTPMiddleware` type | ❌ Skip | FastHTTP-specific; write equivalent Hertz middleware |
+| `telemetry.HTTPMiddleware()` | ❌ Skip | Returns `fasthttp.RequestHandler`; expose `/metrics` via Hertz instead |
+| Provider outbound clients | ✅ Transparent | FastHTTP client inside core; invisible to your server code |
+
+#### Hertz-specific notes
+
+Hertz uses **netpoll** (epoll-based) as its network layer on Linux, making it independently competitive with FastHTTP rather than wrapping it. The two frameworks are **not API-compatible** — `*app.RequestContext` and `*fasthttp.RequestCtx` are different types with similar ergonomics.
+
+Hertz shares two transitive dependencies with Bifrost that matter:
+- `bytedance/sonic` — same high-performance JSON library; no conflict
+- `cloudwego/base64x` — already in Bifrost's dependency graph as an indirect dep (via sonic)
+
+For the `/metrics` Prometheus endpoint in Hertz, use the standard adaptor:
+
+```go
+import "github.com/hertz-contrib/adaptor"  // net/http → Hertz adaptor
+
+h.GET("/metrics", adaptor.NewHertzHTTPHandlerFunc(
+    promhttp.HandlerFor(registry, promhttp.HandlerOpts{}),
+))
+```
+
+---
+
+### FastHTTP vs Hertz: Which to Choose?
+
+| Criterion | FastHTTP + fasthttp/router | Hertz |
+|-----------|---------------------------|-------|
+| Alignment with Bifrost core | Same library, zero friction | Different library, minor adaptation |
+| Performance (Linux) | ~6–8µs/req overhead | ~5–7µs/req overhead (netpoll); comparable |
+| Middleware reuse from Bifrost | Direct (`BifrostHTTPMiddleware`) | Requires thin adapter |
+| SSE streaming | Manual `SetBodyStreamWriter` | `c.SetBodyStream` with `io.Pipe` |
+| Ecosystem maturity | Very mature, widely deployed | Younger; ByteDance internal origin |
+| HTTP/2 support | ❌ No | ✅ Yes (via ALPN/TLS) |
+| Recommendation | **Simplest path** — no adaptation needed | Better if you need HTTP/2 or prefer Hertz ergonomics |
+
+**Bottom line**: FastHTTP is the path of least resistance since the core already depends on it and `BifrostHTTPMiddleware` types match natively. Hertz is a valid alternative (especially for HTTP/2), requiring only ~50 lines of adaptation for middleware and the `/metrics` endpoint.
 
 ---
 
@@ -859,6 +930,189 @@ Multiple keys for the same provider are automatically load-balanced using the `w
 ### 5. Concurrency Model
 
 Bifrost uses per-provider buffered channels (goroutine pools) for request dispatch. The `InitialPoolSize` (default: 5000) pre-allocates channel message objects to minimize GC pressure. At 5k RPS the core adds ~11µs overhead.
+
+---
+
+## Alternative: Hertz Server Wiring
+
+If you prefer Hertz, the only changes are in `server/server.go` and `server/handlers.go`. The `config`, `account`, and `observability` packages are **identical**.
+
+### `server/server.go` with Hertz
+
+```go
+package server
+
+import (
+    "context"
+
+    "github.com/cloudwego/hertz/pkg/app"
+    "github.com/cloudwego/hertz/pkg/app/server"
+    "github.com/cloudwego/hertz/pkg/common/adaptor"    // net/http → Hertz adaptor
+    "github.com/prometheus/client_golang/prometheus"
+    "github.com/prometheus/client_golang/prometheus/promhttp"
+    bifrost "github.com/maximhq/bifrost/core"
+    schemas "github.com/maximhq/bifrost/core/schemas"
+
+    "github.com/your-org/my-llm-proxy/account"
+    "github.com/your-org/my-llm-proxy/config"
+    "github.com/your-org/my-llm-proxy/observability"
+)
+
+type Proxy struct {
+    cfg      *config.Config
+    client   *bifrost.Bifrost
+    registry *prometheus.Registry
+    logger   schemas.Logger
+}
+
+func New(cfg *config.Config) (*Proxy, error) {
+    logger := bifrost.NewDefaultLogger(schemas.LogLevelInfo)
+    llmPlugins, registry := observability.Setup(cfg, logger)
+
+    acc := account.New(cfg)
+    client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
+        Account:         acc,
+        LLMPlugins:      llmPlugins,
+        Logger:          logger,
+        InitialPoolSize: 5000,
+    })
+    if err != nil {
+        return nil, err
+    }
+    return &Proxy{cfg: cfg, client: client, registry: registry, logger: logger}, nil
+}
+
+func (p *Proxy) Start(host, port string) error {
+    h := server.Default(server.WithHostPorts(host + ":" + port))
+
+    // ── Auth middleware ─────────────────────────────────────────────────────
+    if p.cfg.AuthToken != "" {
+        h.Use(func(c context.Context, ctx *app.RequestContext) {
+            auth := string(ctx.GetHeader("Authorization"))
+            if len(auth) < 8 || auth[7:] != p.cfg.AuthToken {
+                ctx.AbortWithStatusJSON(401, map[string]string{"error": "unauthorized"})
+                return
+            }
+            ctx.Next(c)
+        })
+    }
+
+    handler := &Handler{client: p.client}
+
+    h.POST("/v1/chat/completions", handler.ChatCompletions)
+    h.POST("/v1/embeddings",       handler.Embeddings)
+    h.GET("/health",               handler.Health)
+
+    // ── Prometheus via net/http adaptor ─────────────────────────────────────
+    metricsHTTP := promhttp.HandlerFor(p.registry, promhttp.HandlerOpts{})
+    h.GET("/metrics", adaptor.NewHertzHTTPHandlerFunc(metricsHTTP.ServeHTTP))
+
+    h.Spin()
+    return nil
+}
+```
+
+### `server/handlers.go` with Hertz
+
+```go
+package server
+
+import (
+    "bufio"
+    "context"
+    "fmt"
+
+    "github.com/bytedance/sonic"
+    "github.com/cloudwego/hertz/pkg/app"
+    bifrost "github.com/maximhq/bifrost/core"
+    schemas "github.com/maximhq/bifrost/core/schemas"
+)
+
+type Handler struct{ client *bifrost.Bifrost }
+
+func (h *Handler) ChatCompletions(c context.Context, ctx *app.RequestContext) {
+    var req schemas.BifrostChatRequest
+    if err := sonic.Unmarshal(ctx.Request.Body(), &req); err != nil {
+        ctx.AbortWithStatusJSON(400, map[string]string{"error": "invalid body"})
+        return
+    }
+
+    // Wrap Hertz context into BifrostContext
+    bifrostCtx, cancel := schemas.NewBifrostContextWithCancel(c)
+    defer cancel()
+
+    if req.Params != nil && req.Params.Stream != nil && *req.Params.Stream {
+        stream, bifrostErr := h.client.ChatCompletionStreamRequest(bifrostCtx, &req)
+        if bifrostErr != nil {
+            ctx.AbortWithStatusJSON(500, map[string]string{"error": bifrostErr.Error.Message})
+            return
+        }
+        // SSE via Hertz chunked streaming
+        ctx.Response.Header.Set("Content-Type", "text/event-stream")
+        ctx.Response.Header.Set("Cache-Control", "no-cache")
+        ctx.SetBodyStream(newSSEReader(stream), -1)
+        return
+    }
+
+    resp, bifrostErr := h.client.ChatCompletionRequest(bifrostCtx, &req)
+    if bifrostErr != nil {
+        ctx.AbortWithStatusJSON(500, map[string]string{"error": bifrostErr.Error.Message})
+        return
+    }
+    body, _ := sonic.Marshal(resp)
+    ctx.Data(200, "application/json", body)
+}
+
+func (h *Handler) Embeddings(c context.Context, ctx *app.RequestContext) {
+    var req schemas.BifrostEmbeddingRequest
+    if err := sonic.Unmarshal(ctx.Request.Body(), &req); err != nil {
+        ctx.AbortWithStatusJSON(400, map[string]string{"error": "invalid body"})
+        return
+    }
+    bifrostCtx, cancel := schemas.NewBifrostContextWithCancel(c)
+    defer cancel()
+    resp, bifrostErr := h.client.EmbeddingRequest(bifrostCtx, &req)
+    if bifrostErr != nil {
+        ctx.AbortWithStatusJSON(500, map[string]string{"error": bifrostErr.Error.Message})
+        return
+    }
+    body, _ := sonic.Marshal(resp)
+    ctx.Data(200, "application/json", body)
+}
+
+func (h *Handler) Health(_ context.Context, ctx *app.RequestContext) {
+    ctx.Data(200, "application/json", []byte(`{"status":"ok"}`))
+}
+
+// newSSEReader returns an io.Reader that serialises stream chunks as SSE events.
+func newSSEReader(stream chan *schemas.BifrostStreamChunk) *io.PipeReader {
+    pr, pw := io.Pipe()
+    go func() {
+        w := bufio.NewWriter(pw)
+        for chunk := range stream {
+            if chunk == nil {
+                break
+            }
+            data, _ := sonic.Marshal(chunk)
+            fmt.Fprintf(w, "data: %s\n\n", data)
+            w.Flush()
+        }
+        fmt.Fprint(w, "data: [DONE]\n\n")
+        w.Flush()
+        pw.Close()
+    }()
+    return pr
+}
+```
+
+The **key differences** from the FastHTTP version are:
+1. `*app.RequestContext` instead of `*fasthttp.RequestCtx`
+2. `ctx.Request.Body()` instead of `ctx.PostBody()`
+3. `ctx.SetBodyStream(reader, -1)` instead of `ctx.SetBodyStreamWriter`
+4. Hertz middleware uses `ctx.Next(c)` / `ctx.Abort()` instead of calling `next(ctx)`
+5. `/metrics` uses the `adaptor` package to bridge `net/http.Handler` → Hertz
+
+Everything else — `config`, `account`, `observability` packages, and the Bifrost core calls — is **identical**.
 
 ---
 
